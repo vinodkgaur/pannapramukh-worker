@@ -1,8 +1,8 @@
 name: PDF से मतदाता सूची
 on:
   schedule:
-    - cron: "*/10 * * * *"
-  workflow_dispatch: {}
+    - cron: "*/10 * * * *"      # हर 10 मिनट में देखता है कि कोई नया PDF आया है या नहीं
+  workflow_dispatch: {}          # Actions टैब से "Run workflow" दबाकर तुरंत भी चला सकते हैं
 concurrency: { group: convert, cancel-in-progress: false }
 jobs:
   convert:

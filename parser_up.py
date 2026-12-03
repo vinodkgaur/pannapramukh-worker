@@ -32,6 +32,21 @@ def ocr_line(img):
     img.save("tmp_c.png")
     t=run(["tesseract","tmp_c.png","stdout","-l","hin","--psm","7"]).strip()
     return re.sub(r'\s+',' ',t)
+def hdr_names(im, htxt_lines):
+    """पन्ने के ऊपर से मतदान केंद्र (भवन) और मतदान स्थल (बूथ) के पूरे नाम। अंक text-layer से, नाम OCR से"""
+    w,h=im.size
+    im.crop((0,int(h*0.025),w,int(h*0.115))).save("tmp_h.png")
+    t=run(["tesseract","tmp_h.png","stdout","-l","hin","--psm","6"])
+    t=re.sub(r'[ \t]+',' ',t)
+    def grab(tag,nxt):
+        m=re.search(tag+r'[^:\n]*:\s*\d*\s*[-–]\s*(.+?)\s+'+nxt,t)
+        return m.group(1).strip() if m else ""
+    stn=grab(r'4-\s*मतदान\s+के','5-'); site=grab(r'6-\s*मतदान\s+स्थ','7-')
+    room=re.search(r'(\d+)\s+7-',"\n".join(l for l in htxt_lines if re.match(r'^\s*6-',l)))
+    clean=lambda x: re.sub(r'\s+',' ',re.sub(r'[।॥|!]+\s*$','',x)).strip()
+    if site and re.search(r'[।॥|!lI]\s*$',site) and room: site=clean(site)+' '+room[1]
+    return clean(stn), clean(site)
+names={}
 rows=[]; log=[]
 hdr_cache={}
 NPAGES=int(re.search(r'Pages:\s+(\d+)',run(['pdfinfo',PDF])).group(1))
@@ -48,6 +63,10 @@ for page in range(1,NPAGES+1):
     hdr=" | ".join(l for l in htxt[:8] if re.match(r'^\s*[4-7]-',l))
     nums=lambda tag: re.search(tag+r'[^0-9|]*?(\d+)',hdr)
     kendra=re.search(r'4-[^|]*?:\s*(\d+)',hdr); sthal=re.search(r'6-[^|]*?:\s*(\d+)',hdr); ward=re.search(r'7-[^|]*?:\s*(\d+)',hdr); sam=re.search(r'5-[^|]*?:\s*([\d, ]+)',hdr)
+    kk=(kendra[1] if kendra else '', sthal[1] if sthal else '')
+    if kk not in names:
+        try: names[kk]=hdr_names(im,htxt)
+        except Exception: names[kk]=('','')
     offs=sorted(set(round(w[0]-215.93) for w in ids))
     for off in sorted(set(int(round((w[0]-215.93)/10.0)*10) for w in ids)):
         col=[w for w in ids if abs(w[0]-215.93-off)<12]
@@ -80,7 +99,7 @@ for page in range(1,NPAGES+1):
             uid=w[4]
             rows.append(dict(serial=ser[0][4] if ser else "",house=house,name=nm,relative_name=fa,
               voter_uid=uid,gender="महिला" if uid[3]=="F" else "पुरुष",age=age[0][4] if age else "",
-              polling_station_no=kendra[1] if kendra else "",polling_site_no=sthal[1] if sthal else "",
+              polling_station_no=kendra[1] if kendra else "",polling_site_no=sthal[1] if sthal else "",polling_station_name=names[kk][0],polling_site_name=names[kk][1],
               ward_no=ward[1] if ward else "",related_wards=(sam[1].strip() if sam else ""),
               source_page=page,needs_review="Y" if low else ""))
     print("page",page,len(rows),flush=True)

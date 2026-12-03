@@ -6,8 +6,13 @@ GitHub Actions इसे हर कुछ मिनट पर चलाता �
 """
 import csv, difflib, json, os, re, subprocess, sys, tempfile, urllib.parse as up, urllib.request as ur, urllib.error as ue
 
-URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
-KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
+def _clean_url(u):
+    u = u.strip().strip("\"'").rstrip("/")
+    u = re.sub(r"/(rest|auth|storage)/v1.*$", "", u)
+    if u and not u.startswith("http"): u = "https://" + u
+    return u
+URL = _clean_url(os.environ.get("SUPABASE_URL", ""))
+KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip().strip("\"'")
 HERE = os.path.dirname(os.path.abspath(__file__))
 STUCK_MIN = 60          # 'processing' इससे ज़्यादा अटकी रहे तो फिर से कोशिश
 MIN_VOTERS = 30
@@ -128,7 +133,7 @@ def insert_list(gp_id, rows):
                         "page_no": int(r["source_page"]) if str(r.get("source_page", "")).isdigit() else None,
                         "uid": uid, "name": r.get("name", ""), "relation": r.get("relation_type", ""), "rel_name": r.get("relative_name", ""),
                         "house": r.get("house", ""), "age": r.get("age", ""), "gender": r.get("gender", ""),
-                        "ward": r.get("ward_no") or "—", "street": r.get("street", ""), "booth_no": r.get("polling_station_no", ""),
+                        "ward": r.get("ward_no") or "—", "street": r.get("street", ""), "booth_no": r.get("polling_site_no", ""), "booth_name": r.get("polling_site_name", ""), "station_no": r.get("polling_station_no", ""), "station_name": r.get("polling_station_name", ""),
                         "deleted": False, "review": r.get("needs_review") == "Y"})
         for i in range(0, len(out), 500):
             api("POST", "/rest/v1/voters", out[i:i + 500], {"Prefer": "resolution=ignore-duplicates,return=minimal"})

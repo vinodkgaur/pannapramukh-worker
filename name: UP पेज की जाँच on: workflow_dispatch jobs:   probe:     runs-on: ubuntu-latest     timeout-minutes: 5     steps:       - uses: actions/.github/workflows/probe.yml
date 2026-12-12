@@ -1,0 +1,10 @@
+name: UP पेज की जाँच
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: आयोग का पेज खोलकर देखो
+        run: python3 probe_up.py

@@ -1,0 +1,97 @@
+"""बिहार राज्य निर्वाचन आयोग की साइट से एक पंचायत की वार्ड-वार मतदाता सूची (मूल सूची 'M') की PDF उतारना।
+साइट ASP.NET WebForms है: जिला → प्रखंड → पंचायत चुनने पर पूरा पेज postback होता है, फिर वार्ड चुनकर 'Download PDF'।
+कोई कैप्चा नहीं है। हम धीरे (हर अनुरोध के बीच देरी) और एक-एक पंचायत करके उतारते हैं।"""
+import html, http.cookiejar, re, time, urllib.parse as up, urllib.request as ur, urllib.error as ue
+
+import os
+BASE = os.environ.get("BIHAR_BASE") or "https://sec2021.bihar.gov.in/claim-objection/download"
+P = "ctl00$ContentPlaceHolder1$"
+DELAY = 2.0
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+
+class SiteError(Exception): pass
+
+
+class Transient(Exception): pass
+
+
+def opts(page, name):
+    m = re.search(r'<select[^>]*name="%s"[^>]*>(.*?)</select>' % re.escape(name), page, re.S)
+    if not m: return []
+    return [(v, html.unescape(re.sub(r"<[^>]+>", "", t)).strip()) for v, t in re.findall(r'<option[^>]*value="([^"]*)"[^>]*>(.*?)</option>', m.group(1), re.S)]
+
+
+def hidden(page):
+    return {n: html.unescape(v) for n, v in re.findall(r'<input[^>]*type="hidden"[^>]*name="([^"]+)"[^>]*value="([^"]*)"', page)}
+
+
+class Site:
+    def __init__(self, base=None, delay=DELAY):
+        self.base, self.delay = base or BASE, delay
+        self.op = ur.build_opener(ur.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.op.addheaders = [("User-Agent", UA), ("Accept-Language", "hi,en;q=0.8")]
+        self.sel = {"d": "", "b": "", "g": ""}
+        self.page = ""
+
+    def _open(self, req):
+        for k in range(3):
+            try:
+                with self.op.open(req, timeout=120) as r: return r.read(), r.headers.get("Content-Type", "")
+            except ue.HTTPError as e:
+                if e.code in (429, 500, 502, 503, 504) and k < 2: time.sleep(5 * (k + 1)); continue
+                raise Transient("साइट से %s" % e.code)
+            except (ue.URLError, TimeoutError, ConnectionError) as e:
+                if k < 2: time.sleep(5 * (k + 1)); continue
+                raise Transient(str(e))
+
+    def get(self):
+        b, _ = self._open(ur.Request(self.base)); self.page = b.decode("utf-8", "ignore")
+        if "ddlDistrict" not in self.page: raise SiteError("साइट का ढाँचा बदला लगता है")
+
+    def post(self, target, ward="0", download=False):
+        f = hidden(self.page); f["__EVENTTARGET"] = "" if download else P + target; f["__EVENTARGUMENT"] = ""
+        for key, name in (("d", "ddlDistrict"), ("b", "ddlBlock"), ("g", "ddlPanchayat")):
+            have = [v for v, _ in opts(self.page, P + name)]
+            f[P + name] = self.sel[key] if self.sel[key] in have else (have[0] if have else "")      # बाकी सूचियाँ वही जो पेज अभी दिखा रहा है
+        f[P + "ddlWard"] = ward
+        f[P + "rdo"] = "M"
+        if download: f[P + "btnDownload"] = "Download PDF"
+        time.sleep(self.delay)
+        body, ct = self._open(ur.Request(self.base, data=up.urlencode(f).encode(), headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": self.base}))
+        if download: return body, ct
+        self.page = body.decode("utf-8", "ignore"); return None
+
+    def choose(self, d, b, g):
+        """जिला/प्रखंड/पंचायत की ID चुनकर वार्ड सूची लौटाता है"""
+        self.get()
+        for key, name, want, tgt in (("d", "ddlDistrict", str(d), "ddlDistrict"), ("b", "ddlBlock", str(b), "ddlBlock"), ("g", "ddlPanchayat", str(g), "ddlPanchayat")):
+            have = [v for v, _ in opts(self.page, P + name)]
+            if want not in have: raise SiteError("साइट की सूची में %s नहीं मिला (%s)" % (name[3:], want))
+            self.sel[key] = want
+            if key == "d": self.post("ddlDistrict")
+            elif key == "b": self.post("ddlBlock")
+            else: self.post("ddlPanchayat")
+            # postback के बाद नीचे की सूचियाँ बदल जाती हैं; चुनाव फिर से जमाते हैं
+        wards = [v for v, _ in opts(self.page, P + "ddlWard") if v not in ("", "0", "-1")]
+        return wards
+
+    def download(self, ward):
+        body, ct = self.post("", ward, True)
+        if body[:5] == b"%PDF-": return body
+        self.post("ddlPanchayat")                                   # स्थिति ताज़ा करके एक बार और
+        body, ct = self.post("", ward, True)
+        if body[:5] == b"%PDF-": return body
+        return None
+
+
+def fetch_gp(d, b, g, log=print, delay=DELAY):
+    """[(वार्ड, pdf_bytes), ...]; जिन वार्डों की PDF नहीं मिली उनकी सूची भी: (गुम वार्ड)"""
+    s = Site(delay=delay); wards = s.choose(d, b, g)
+    if not wards: raise SiteError("इस पंचायत के वार्ड साइट पर नहीं दिखे")
+    out, miss = [], []
+    for w in wards:
+        pdf = s.download(w)
+        if pdf: out.append((w, pdf)); log("  वार्ड %s: PDF %d KB" % (w, len(pdf) // 1024))
+        else: miss.append(w); log("  वार्ड %s: PDF नहीं मिली" % w)
+    return out, miss

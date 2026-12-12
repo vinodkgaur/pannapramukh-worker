@@ -1,4 +1,4 @@
-"""पन्ना प्रमुख: उम्मीदवारों के जमा किए PDF को अपने आप मतदाता सूची में बदलने वाला कर्मचारी।
+"""व्यूहरचना: उम्मीदवारों के जमा किए PDF को अपने आप मतदाता सूची में बदलने वाला कर्मचारी।
 GitHub Actions इसे हर कुछ मिनट पर चलाता है।  SUPABASE_URL और SUPABASE_SERVICE_KEY सिर्फ़ GitHub Secrets में रहते हैं।
 
 चलाने का क्रम:  नया (status=uploaded) अनुरोध उठाओ → PDF उतारो → पार्स → जाँच → डालो → ready / failed
@@ -52,22 +52,22 @@ def download(path):
 
 
 # ---------------------------------------------------------------- पार्स और जाँच
-def parse_pdf(pdf, out_csv):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "parser_up.py"), pdf, out_csv], capture_output=True, text=True, timeout=3300)
+def parse_pdf(pdf, out_csv, code=""):
+    r = subprocess.run([sys.executable, os.path.join(HERE, "parser_br.py" if str(code).startswith("BR-") else "parser_up.py"), pdf, out_csv], capture_output=True, text=True, timeout=3300)
     if r.returncode != 0 or not os.path.exists(out_csv) or os.path.getsize(out_csv) < 10:
         raise ValueError("इस PDF में मतदाताओं की सूची नहीं मिली। आयोग की साइट से ग्राम पंचायत की मतदाता सूची वाली PDF ही डालें।")
     with open(out_csv, encoding="utf-8-sig", newline="") as f:
         return list(csv.DictReader(f))
 
 
-def header_text(pdf):
+def header_text(pdf, region=(0.02, 0.12)):
     """पहले पन्ने के ऊपरी हिस्से से OCR (text-layer के हिंदी अक्षर बिगड़े होते हैं)"""
     d = tempfile.mkdtemp()
     subprocess.run(["pdftoppm", "-f", "1", "-l", "1", "-r", "200", "-gray", "-png", pdf, d + "/h"], check=True, timeout=120)
     img = [x for x in os.listdir(d) if x.endswith(".png")][0]
     from PIL import Image
     im = Image.open(d + "/" + img); w, h = im.size
-    im.crop((0, int(h * 0.02), w, int(h * 0.12))).save(d + "/c.png")
+    im.crop((0, int(h * region[0]), w, int(h * region[1]))).save(d + "/c.png")
     r = subprocess.run(["tesseract", d + "/c.png", "stdout", "-l", "hin", "--psm", "6"], capture_output=True, text=True, timeout=120)
     return r.stdout
 
@@ -167,7 +167,7 @@ def process(req):
     d = tempfile.mkdtemp()
     pdf = d + "/in.pdf"; open(pdf, "wb").write(pdf_bytes)
     try:
-        rows = parse_pdf(pdf, d + "/v.csv")
+        rows = parse_pdf(pdf, d + "/v.csv", gp["code"])
         bad, warn = check(rows, pdf, gp["name"])
     except ValueError as e:
         finish(rid, "failed", str(e)); return "failed"
@@ -183,6 +183,74 @@ def process(req):
     return "ready"
 
 
+# ---------------------------------------------------------------- बिहार: साइट से वार्ड-वार PDF उतारकर अपने-आप सूची
+def check_br(rows, pdf, gp_name):
+    """एक वार्ड की PDF की जाँच (वार्ड में मतदाता कम हो सकते हैं, इसलिए MIN_VOTERS नहीं)"""
+    n = len(rows)
+    if n < 1: return "कोई मतदाता नहीं मिला"
+    ids = [r["voter_uid"] for r in rows]
+    if len(set(ids)) < n * 0.98: return "एक ही मतदाता ID कई बार निकली"
+    ser = sorted({int(r["serial"]) for r in rows if str(r.get("serial", "")).isdigit()})
+    if ser and ser[-1] - len(ser) > max(3, ser[-1] * 0.03): return "क्रमांक छूटे हैं (%d में से %d मिले)" % (ser[-1], len(ser))
+    if sum(1 for r in rows if not r["name"].strip()) > n * 0.05: return "बहुत से नाम पढ़े नहीं जा सके"
+    try: hdr = header_text(pdf, (0.07, 0.125))
+    except Exception: hdr = ""
+    if hdr.strip() and not gp_name_matches(hdr, gp_name): return "PDF किसी और पंचायत की लगती है"
+    return None
+
+
+def process_br(req, gp):
+    import bihar_fetch
+    rid = req["id"]
+    got = api("PATCH", "/rest/v1/list_requests?id=eq.%s&status=in.(wanted,uploaded)" % rid, {"status": "processing"}, {"Prefer": "return=representation"})
+    if not got: return "skip"
+    print("→ बिहार", rid, gp["code"], gp["name"], flush=True)
+    existing = api("GET", "/rest/v1/voter_lists?gp_id=eq.%s&select=id" % gp["id"])
+    if existing:
+        finish(rid, "ready", None, existing[0]["id"]); return "ready"
+    blk = api("GET", "/rest/v1/areas?id=eq.%s&select=code,parent_id" % gp["parent_id"])[0]
+    m = re.match(r"BR-B(\d+)-(\d+)$", blk["code"] or ""); g = (gp["code"] or "")[4:]
+    if not m or not g: finish(rid, "failed", "इस पंचायत का कोड ठीक नहीं; सहायता से संपर्क करें।"); return "failed"
+    try:
+        pdfs, miss = bihar_fetch.fetch_gp(m.group(1), m.group(2), g)
+    except bihar_fetch.Transient as e:
+        print("  साइट अभी नहीं खुल रही:", e); api("PATCH", "/rest/v1/list_requests?id=eq.%s&status=eq.processing" % rid, {"status": "wanted"}); return "retry"
+    except bihar_fetch.SiteError as e:
+        print("  ✗", e); finish(rid, "failed", "आयोग की साइट पर यह पंचायत नहीं मिली या साइट बदल गई है; सहायता से संपर्क करें।"); return "failed"
+    rows, bads, warn = [], [], []
+    d = tempfile.mkdtemp()
+    for w, b in pdfs:
+        pdf = "%s/w%s.pdf" % (d, w); open(pdf, "wb").write(b)
+        try:
+            r = parse_pdf(pdf, "%s/w%s.csv" % (d, w), gp["code"])
+            bad = check_br(r, pdf, gp["name"])
+        except ValueError as e: r, bad = [], str(e)
+        if bad: bads.append("वार्ड %s: %s" % (w, bad)); continue
+        for x in r:
+            if not x.get("ward_no"): x["ward_no"] = w
+        rows += r
+    if not rows:
+        msg = "; ".join(bads[:3]) or "आयोग की साइट पर इस पंचायत की सूची नहीं मिली"
+        print("  ✗", msg); finish(rid, "failed", msg); return "failed"
+    if bads or miss:
+        warn.append("%d वार्ड अधूरे: %s" % (len(bads) + len(miss), ", ".join([b.split(":")[0] for b in bads] + ["वार्ड " + x for x in miss])))
+    lid = insert_list(gp["id"], rows)
+    for o in api("GET", "/rest/v1/list_requests?gp_id=eq.%s&status=in.(wanted,uploaded,processing,failed)&select=id" % gp["id"]):
+        finish(o["id"], "ready", ("; ".join(warn) or None), lid)
+    print("  ✓ %d मतदाता %s" % (len(rows), "(" + "; ".join(warn) + ")" if warn else ""), flush=True)
+    return "ready"
+
+
+def br_wanted():
+    """'wanted' अनुरोधों में से बिहार की पंचायतों वाले (साइट से अपने-आप उतरते हैं)"""
+    ws = api("GET", "/rest/v1/list_requests?status=eq.wanted&order=created_at&limit=10&select=id,gp_id,file_path")
+    out = []
+    for r in ws:
+        a = api("GET", "/rest/v1/areas?id=eq.%s&select=id,name,code,parent_id" % r["gp_id"])
+        if a and str(a[0]["code"]).startswith("BR-"): out.append((r, a[0]))
+    return out
+
+
 def main():
     if not URL or not KEY: sys.exit("SUPABASE_URL / SUPABASE_SERVICE_KEY नहीं मिले")
     # अटकी 'processing' को वापस कतार में
@@ -190,7 +258,14 @@ def main():
     try: api("PATCH", "/rest/v1/list_requests?status=eq.processing&created_at=lt.%s" % q(cut), {"status": "uploaded"})
     except Exception as e: print("stuck-reset:", e)
     reqs = api("GET", "/rest/v1/list_requests?status=eq.uploaded&order=created_at&limit=5&select=id,gp_id,file_path")
-    if not reqs: print("कोई नया PDF नहीं"); return
+    brs = br_wanted()
+    for r, gp in brs[:2]:
+        try: process_br(r, gp)
+        except Exception as e:
+            print("  त्रुटि:", repr(e))
+            try: api("PATCH", "/rest/v1/list_requests?id=eq.%s&status=eq.processing" % r["id"], {"status": "wanted"})
+            except Exception: pass
+    if not reqs and not brs: print("कोई नया PDF नहीं"); return
     for r in reqs:
         try: process(r)
         except Transient as e:
@@ -206,6 +281,6 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "pending":      # workflow का सस्ता जाँच-चरण: कुछ बाकी है?
         reqs = api("GET", "/rest/v1/list_requests?status=in.(uploaded,processing)&select=id&limit=1")
-        print("yes" if reqs else "no")
+        print("yes" if (reqs or br_wanted()) else "no")
     else:
         main()

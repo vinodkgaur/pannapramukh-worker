@@ -62,7 +62,7 @@ for page in range(1,NPAGES+1):
     htxt=run(["pdftotext","-f",str(page),"-l",str(page),"-layout",PDF,"-"]).splitlines()
     hdr=" | ".join(l for l in htxt[:8] if re.match(r'^\s*[4-7]-',l))
     nums=lambda tag: re.search(tag+r'[^0-9|]*?(\d+)',hdr)
-    kendra=re.search(r'4-[^|]*?:\s*(\d+)',hdr); sthal=re.search(r'6-[^|]*?:\s*(\d+)',hdr); ward=re.search(r'7-[^|]*?:\s*(\d+)',hdr); sam=re.search(r'5-[^|]*?:\s*([\d, ]+)',hdr)
+    kendra=re.search(r'(?<!\d)4-[^|]*?:\s*(\d+)',hdr); sthal=re.search(r'(?<!\d)6-[^|]*?:\s*(\d+)',hdr); ward=re.search(r'(?<!\d)7-[^|]*?:\s*(\d+)',hdr); sam=re.search(r'(?<!\d)5-[^|]*?:\s*([\d, ]+)',hdr)   # (?<!\d): "47-" जैसे केंद्र/स्थल नंबर के अंत वाले 7- को हैडर की 7- न समझें
     kk=(kendra[1] if kendra else '', sthal[1] if sthal else '')
     if kk not in names:
         try: names[kk]=hdr_names(im,htxt)
@@ -103,6 +103,20 @@ for page in range(1,NPAGES+1):
               ward_no=ward[1] if ward else "",related_wards=(sam[1].strip() if sam else ""),
               source_page=page,needs_review="Y" if low else ""))
     print("page",page,len(rows),flush=True)
+# जिन पन्नों के हैडर में वार्ड पढ़ा नहीं गया (text-layer बिगड़ी), उन्हें आसपास के पन्नों से भरना (वार्ड पन्नों में क्रम से आते हैं)
+pw = {}
+for r in rows:
+    if r["ward_no"]: pw[(r["polling_site_no"], r["source_page"])] = r["ward_no"]
+def _near(site, pg, step):
+    for k in range(1, 6):
+        v = pw.get((site, pg + step * k))
+        if v: return v
+    return ""
+for r in rows:
+    if r["ward_no"]: continue
+    a, b = _near(r["polling_site_no"], r["source_page"], -1), _near(r["polling_site_no"], r["source_page"], 1)
+    r["ward_no"] = a or b
+    if a != b: r["needs_review"] = "Y"
 if not rows: print('done 0'); open(OUT,'w').write(''); sys.exit(3)
 with open(OUT,"w",newline="",encoding="utf-8-sig") as fh:
     wr=csv.DictWriter(fh,fieldnames=list(rows[0].keys())); wr.writeheader(); wr.writerows(rows)

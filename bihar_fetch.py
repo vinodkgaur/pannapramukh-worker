@@ -40,7 +40,7 @@ class Site:
         self.op = ur.build_opener(ur.HTTPCookieProcessor(http.cookiejar.CookieJar()), ur.HTTPSHandler(context=_ctx()))
         self.op.addheaders = [("User-Agent", UA), ("Accept-Language", "hi,en;q=0.8")]
         self.sel = {"d": "", "b": "", "g": ""}
-        self.page = ""
+        self.page = ""; self.last = ""
 
     def _open(self, req):
         for k in range(3):
@@ -87,12 +87,39 @@ class Site:
         wards = [v for v, _ in opts(self.page, P + "ddlWard") if v not in ("", "0", "-1")]
         return wards
 
+    def _what(self, body, ct):
+        t = re.sub(r"\s+", " ", re.sub(r"<script.*?</script>|<style.*?</style>|<[^>]+>", " ", body[:200000].decode("utf-8", "ignore"), flags=re.S))
+        m = re.findall(r"['\"]([^'\"<>\n]{0,120}(?:[Ss]elect|[Ee]rror|[Ii]nvalid|[Nn]ot [Ff]ound|नहीं|कृपया|त्रुटि)[^'\"<>\n]{0,120})['\"]", body[:200000].decode("utf-8", "ignore"))
+        return "प्रकार=%s लंबाई=%d शुरुआत=%r संदेश=%r" % (ct, len(body), body[:60], (m[:3] or [t.strip()[:160]]))
+
+    def _link(self, body):
+        """असली साइट "Success" संदेश के बाद स्क्रिप्ट से PDF का लिंक खोलती है (नाम में समय जुड़ा होता है); वही लिंक निकालते हैं"""
+        t = html.unescape(body[:2000000].decode("utf-8", "ignore")).replace("\\/", "/")
+        m = re.findall(r"""(?:https?:)?//[^\s"'<>()\\]+?\.pdf|(?:\.\./|/)?admin/[^\s"'<>()\\]+?\.pdf""", t, re.I)
+        return up.urljoin(self.base, m[-1]) if m else None
+
+    def _fetch(self, body, ct):
+        if body[:5] == b"%PDF-": return body
+        link = self._link(body)
+        if not link: return None
+        for k in range(2):
+            time.sleep(self.delay if k == 0 else 4)
+            try: b, c = self._open(ur.Request(link, headers={"Referer": self.base}))
+            except Transient as e: self.last = "लिंक %s: %s" % (link, e); continue
+            if b[:5] == b"%PDF-": return b
+            self.last = "लिंक %s से PDF नहीं मिली: %s" % (link, self._what(b, c))
+        return None
+
     def download(self, ward):
         body, ct = self.post("", ward, True)
-        if body[:5] == b"%PDF-": return body
+        pdf = self._fetch(body, ct)
+        if pdf: return pdf
+        if not self._link(body): self.last = self._what(body, ct)
         self.post("ddlPanchayat")                                   # स्थिति ताज़ा करके एक बार और
         body, ct = self.post("", ward, True)
-        if body[:5] == b"%PDF-": return body
+        pdf = self._fetch(body, ct)
+        if pdf: return pdf
+        if not self._link(body): self.last = self._what(body, ct)
         return None
 
 
@@ -100,9 +127,11 @@ def fetch_gp(d, b, g, log=print, delay=DELAY):
     """[(वार्ड, pdf_bytes), ...]; जिन वार्डों की PDF नहीं मिली उनकी सूची भी: (गुम वार्ड)"""
     s = Site(delay=delay); wards = s.choose(d, b, g)
     if not wards: raise SiteError("इस पंचायत के वार्ड साइट पर नहीं दिखे")
-    out, miss = [], []
+    out, miss, bad = [], [], 0
     for w in wards:
         pdf = s.download(w)
-        if pdf: out.append((w, pdf)); log("  वार्ड %s: PDF %d KB" % (w, len(pdf) // 1024))
-        else: miss.append(w); log("  वार्ड %s: PDF नहीं मिली" % w)
+        if pdf: out.append((w, pdf)); bad = 0; log("  वार्ड %s: PDF %d KB" % (w, len(pdf) // 1024))
+        else:
+            miss.append(w); bad += 1; log("  वार्ड %s: PDF नहीं मिली | %s" % (w, getattr(s, "last", "")))
+            if bad >= 2 and not out: raise SiteError("PDF नहीं मिल रही; साइट ने यह लौटाया: %s" % getattr(s, "last", ""))
     return out, miss

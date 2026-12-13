@@ -57,9 +57,12 @@ def header(pdf, w1):
     im.crop((0, int(h * 0.685), w, int(h * 0.755))).save(d + "/s.png")
     r = subprocess.run(["tesseract", d + "/s.png", "stdout", "-l", "hin", "--psm", "6"], capture_output=True, text=True, timeout=120)
     st = re.sub(r"\s+", " ", r.stdout).strip(); no = ""; nm = ""
-    m = re.search(r"(\d{1,4})\s+(.+)$", st)
+    m = re.search(r"[:：][\s\-–—]*(\d{1,4})\s+(.+)$", st) or re.search(r"(\d{1,4})\s+(.+)$", st)
     if m: no, nm = m.group(1), m.group(2).strip()
     return ward, no, nm
+
+
+FAST = os.environ.get("BR_FAST") == "1"      # तेज़ मोड: नामों का OCR नहीं (मकान संख्या, EPIC, बूथ के लिए काफ़ी)
 
 
 def parse(pdf):
@@ -67,8 +70,9 @@ def parse(pdf):
     if not W: raise ValueError("PDF खाली लगती है")
     ward, st_no, st_name = header(pdf, W[0])
     d = tempfile.mkdtemp()
-    subprocess.run(["pdftoppm", "-r", str(DPI), "-gray", "-png", pdf, d + "/p"], check=True, timeout=900)
+    if not FAST: subprocess.run(["pdftoppm", "-r", str(DPI), "-gray", "-png", pdf, d + "/p"], check=True, timeout=900)
     pngs = sorted(x for x in os.listdir(d) if x.startswith("p") and x.endswith(".png"))
+    if FAST: pngs = ["-"] * len(W)
     from PIL import Image
     sc = DPI / 72.0
     jobs, cards = [], []                                            # जॉब: (कार्ड, 'name'/'rel', तस्वीर की फ़ाइल)
@@ -76,7 +80,7 @@ def parse(pdf):
         if pi >= len(pngs): break
         refs = [w for w in ws if REF.match(w[4])]
         if not refs: continue
-        im = Image.open(d + "/" + pngs[pi])
+        im = None if FAST else Image.open(d + "/" + pngs[pi])
         xs = sorted({round(r[0]) for r in refs})
         for r in refs:
             same = [w for w in ws if abs(w[1] - r[1]) < 6 and w[0] < r[0] and re.fullmatch(r"\d{1,5}", w[4])]
@@ -96,8 +100,8 @@ def parse(pdf):
                     if not col: c["rev"] = True; continue
                     x0 = col[0] - 1.0; y0 = min(w[1] for w in l) - 2.5; y1 = max(w[3] for w in l) + 2.5
                     fn = "%s/c%d_%s_%d.png" % (d, pi, serial, k)
-                    im.crop((int(x0 * sc), int(y0 * sc), int((colR - 2) * sc), int(y1 * sc))).save(fn)
-                    jobs.append((c, "name" if k == 0 else "relative_name", fn))
+                    if not FAST: im.crop((int(x0 * sc), int(y0 * sc), int((colR - 2) * sc), int(y1 * sc))).save(fn)
+                    if not FAST: jobs.append((c, "name" if k == 0 else "relative_name", fn))
                 elif k == 2:
                     h = [t for t in toks if t.startswith(":")]
                     v = h[0][1:] if h else ""

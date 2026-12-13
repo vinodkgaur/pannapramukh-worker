@@ -52,8 +52,8 @@ def download(path):
 
 
 # ---------------------------------------------------------------- पार्स और जाँच
-def parse_pdf(pdf, out_csv, code=""):
-    r = subprocess.run([sys.executable, os.path.join(HERE, "parser_br.py" if str(code).startswith("BR-") else "parser_up.py"), pdf, out_csv], capture_output=True, text=True, timeout=3300)
+def parse_pdf(pdf, out_csv, code="", fast=False):
+    r = subprocess.run([sys.executable, os.path.join(HERE, "parser_br.py" if str(code).startswith("BR-") else "parser_up.py"), pdf, out_csv], capture_output=True, text=True, timeout=3300, env=dict(os.environ, BR_FAST="1" if fast else "0"))
     if r.returncode != 0 or not os.path.exists(out_csv) or os.path.getsize(out_csv) < 10:
         raise ValueError("इस PDF में मतदाताओं की सूची नहीं मिली। आयोग की साइट से ग्राम पंचायत की मतदाता सूची वाली PDF ही डालें।")
     with open(out_csv, encoding="utf-8-sig", newline="") as f:
@@ -251,21 +251,71 @@ def br_wanted():
     return out
 
 
+def norm_uid(s): return re.sub(r"\s+", "", str(s or "")).upper()
+
+
+def enrich_wanted():
+    """बिहार की सूचियाँ जिनमें मकान संख्या और बूथ जोड़ना बाकी है"""
+    return api("GET", "/rest/v1/voter_lists?enrich=eq.pending&order=id&limit=5&select=id,gp_id")
+
+
+def process_enrich(vl):
+    """आयोग की खोज वाली सूची में वार्ड-वार PDF से मकान संख्या और बूथ EPIC के आधार पर जोड़ना"""
+    import bihar_fetch
+    lid = vl["id"]; now = lambda: __import__("datetime").datetime.utcnow().isoformat() + "Z"
+    got = api("PATCH", "/rest/v1/voter_lists?id=eq.%s&enrich=eq.pending" % lid, {"enrich": "running", "enrich_at": now()}, {"Prefer": "return=representation"})
+    if not got: return "skip"
+    gp = api("GET", "/rest/v1/areas?id=eq.%s&select=id,name,code,parent_id" % vl["gp_id"])[0]
+    print("→ मकान/बूथ जोड़ना", lid, gp["code"], gp["name"], flush=True)
+    blk = api("GET", "/rest/v1/areas?id=eq.%s&select=code" % gp["parent_id"])[0]
+    m = re.match(r"BR-B(\d+)-(\d+)$", blk["code"] or ""); g = (gp["code"] or "")[4:]
+    def setst(st): api("PATCH", "/rest/v1/voter_lists?id=eq.%s" % lid, {"enrich": st, "enrich_at": now()})
+    if not m or not g: setst("failed"); return "failed"
+    try:
+        pdfs, miss = bihar_fetch.fetch_gp(m.group(1), m.group(2), g)
+    except bihar_fetch.Transient as e:
+        print("  साइट अभी नहीं खुल रही:", e); setst("pending"); return "retry"
+    except bihar_fetch.SiteError as e:
+        print("  ✗", e); setst("failed"); return "failed"
+    d = tempfile.mkdtemp(); out, done = [], 0
+    for w, b in pdfs:
+        pdf = "%s/w%s.pdf" % (d, w); open(pdf, "wb").write(b)
+        try: rows = parse_pdf(pdf, "%s/w%s.csv" % (d, w), gp["code"], fast=True)
+        except ValueError as e: print("  वार्ड %s छोड़ा: %s" % (w, e)); continue
+        for r in rows:
+            u = norm_uid(r.get("voter_uid"))
+            if u: out.append({"uid": u, "house": r.get("house", ""), "booth_no": r.get("polling_site_no", ""), "booth_name": r.get("polling_site_name", "")})
+    for i in range(0, len(out), 1000):
+        done += int(api("POST", "/rest/v1/rpc/apply_enrich", {"p_list": lid, "p_rows": out[i:i + 1000]}) or 0)
+    api("PATCH", "/rest/v1/voter_lists?id=eq.%s" % lid, {"enrich": "done", "enrich_at": now(), "updated_at": now()})
+    print("  ✓ %d में मकान/बूथ जुड़े (PDF से %d, छूटे वार्ड %d)" % (done, len(out), len(miss)), flush=True)
+    return "done"
+
+
 def main():
     if not URL or not KEY: sys.exit("SUPABASE_URL / SUPABASE_SERVICE_KEY नहीं मिले")
     # अटकी 'processing' को वापस कतार में
     cut = (__import__("datetime").datetime.utcnow() - __import__("datetime").timedelta(minutes=STUCK_MIN)).isoformat() + "Z"
     try: api("PATCH", "/rest/v1/list_requests?status=eq.processing&created_at=lt.%s" % q(cut), {"status": "uploaded"})
     except Exception as e: print("stuck-reset:", e)
+    try: api("PATCH", "/rest/v1/voter_lists?enrich=eq.running&enrich_at=lt.%s" % q(cut), {"enrich": "pending"})
+    except Exception as e: print("enrich-reset:", e)
     reqs = api("GET", "/rest/v1/list_requests?status=eq.uploaded&order=created_at&limit=5&select=id,gp_id,file_path")
     brs = br_wanted()
+    enr = enrich_wanted()
+    for vl in enr[:2]:
+        try: process_enrich(vl)
+        except Exception as e:
+            print("  त्रुटि:", repr(e))
+            try: api("PATCH", "/rest/v1/voter_lists?id=eq.%s&enrich=eq.running" % vl["id"], {"enrich": "pending"})
+            except Exception: pass
     for r, gp in brs[:2]:
         try: process_br(r, gp)
         except Exception as e:
             print("  त्रुटि:", repr(e))
             try: api("PATCH", "/rest/v1/list_requests?id=eq.%s&status=eq.processing" % r["id"], {"status": "wanted"})
             except Exception: pass
-    if not reqs and not brs: print("कोई नया PDF नहीं"); return
+    if not reqs and not brs and not enr: print("कोई नया PDF नहीं"); return
     for r in reqs:
         try: process(r)
         except Transient as e:
@@ -281,6 +331,6 @@ def main():
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "pending":      # workflow का सस्ता जाँच-चरण: कुछ बाकी है?
         reqs = api("GET", "/rest/v1/list_requests?status=in.(uploaded,processing)&select=id&limit=1")
-        print("yes" if (reqs or br_wanted()) else "no")
+        print("yes" if (reqs or br_wanted() or enrich_wanted()) else "no")
     else:
         main()

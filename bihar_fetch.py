@@ -1,13 +1,21 @@
 """बिहार राज्य निर्वाचन आयोग की साइट से एक पंचायत की वार्ड-वार मतदाता सूची (मूल सूची 'M') की PDF उतारना।
 साइट ASP.NET WebForms है: जिला → प्रखंड → पंचायत चुनने पर पूरा पेज postback होता है, फिर वार्ड चुनकर 'Download PDF'।
 कोई कैप्चा नहीं है। हम धीरे (हर अनुरोध के बीच देरी) और एक-एक पंचायत करके उतारते हैं।"""
-import html, http.cookiejar, re, time, urllib.parse as up, urllib.request as ur, urllib.error as ue
+import html, http.cookiejar, re, ssl, time, urllib.parse as up, urllib.request as ur, urllib.error as ue
 
 import os
 BASE = os.environ.get("BIHAR_BASE") or "https://sec2021.bihar.gov.in/claim-objection/download"
 P = "ctl00$ContentPlaceHolder1$"
 DELAY = 2.0
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+
+def _ctx():
+    """आयोग की साइट अपना बीच का प्रमाणपत्र नहीं भेजती; सही प्रमाणपत्र (Sectigo R36) जोड़ते हैं, जाँच बंद नहीं करते"""
+    c = ssl.create_default_context()
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sectigo_r36.pem")
+    if os.path.exists(p): c.load_verify_locations(p)
+    return c
 
 
 class SiteError(Exception): pass
@@ -29,7 +37,7 @@ def hidden(page):
 class Site:
     def __init__(self, base=None, delay=DELAY):
         self.base, self.delay = base or BASE, delay
-        self.op = ur.build_opener(ur.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        self.op = ur.build_opener(ur.HTTPCookieProcessor(http.cookiejar.CookieJar()), ur.HTTPSHandler(context=_ctx()))
         self.op.addheaders = [("User-Agent", UA), ("Accept-Language", "hi,en;q=0.8")]
         self.sel = {"d": "", "b": "", "g": ""}
         self.page = ""

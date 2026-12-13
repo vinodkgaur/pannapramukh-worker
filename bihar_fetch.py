@@ -47,8 +47,10 @@ class Site:
             try:
                 with self.op.open(req, timeout=120) as r: return r.read(), r.headers.get("Content-Type", "")
             except ue.HTTPError as e:
-                if e.code in (429, 500, 502, 503, 504) and k < 2: time.sleep(5 * (k + 1)); continue
-                raise Transient("साइट से %s" % e.code)
+                try: snip = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", e.read(4000).decode("utf-8", "ignore")))[:200]
+                except Exception: snip = ""
+                if e.code in (429, 502, 503, 504) and k < 2 or e.code == 500 and k < 1: time.sleep(5 * (k + 1)); continue
+                raise Transient("साइट से %s (%s %s) %s" % (e.code, req.get_method(), req.full_url.split("/")[-1], snip))
             except (ue.URLError, TimeoutError, ConnectionError) as e:
                 if k < 2: time.sleep(5 * (k + 1)); continue
                 raise Transient(str(e))
@@ -62,7 +64,8 @@ class Site:
         for key, name in (("d", "ddlDistrict"), ("b", "ddlBlock"), ("g", "ddlPanchayat")):
             have = [v for v, _ in opts(self.page, P + name)]
             f[P + name] = self.sel[key] if self.sel[key] in have else (have[0] if have else "")      # बाकी सूचियाँ वही जो पेज अभी दिखा रहा है
-        f[P + "ddlWard"] = ward
+        hv = [v for v, _ in opts(self.page, P + "ddlWard")]
+        f[P + "ddlWard"] = ward if ward in hv else (hv[0] if hv else ward)      # पेज की सूची में न हो तो ASP.NET 500 देता है
         f[P + "rdo"] = "M"
         if download: f[P + "btnDownload"] = "Download PDF"
         time.sleep(self.delay)
